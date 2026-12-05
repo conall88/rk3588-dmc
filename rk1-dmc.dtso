@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Memory clock scaling node for the Turing RK1 on Armbian's mainline-based kernels, for the
+ * rk3588_dmc module. The voltages are the RK1 vendor kernel's dmc-opp-table, read from a
+ * running RK1 (vendor kernel 6.1.0-1025-rockchip, 2026-12-05): first vdd_ddr_s0 ("center"),
+ * then vdd_log_s0 ("mem"), each <target min max> in microvolts. The vendor top entry is
+ * "2750 MHz", which the vendor driver maps to the memory's real top rate; the firmware offers
+ * 528, 1068, 1560 and 2112 MHz on these modules, so that is what is listed here. vdd_log_s0's
+ * maximum is 750 mV, not the vendor's 800 mV, to fit mainline's regulator limits for it.
+ *
+ * The module drops any OPP the firmware doesn't offer.
+ */
+
+/dts-v1/;
+/plugin/;
+
+&{/} {
+	dmc {
+		compatible = "fleet-infra,rk3588-dmc";
+		/* GIC_SPI 73 IRQ_TYPE_LEVEL_HIGH, 4-cell GICv3 specifier */
+		interrupt-parent = <&gic>;
+		interrupts = <0 73 4 0>;
+		interrupt-names = "complete";
+		devfreq-events = <&dfi>;
+		/* SCMI_CLK_DDR: only read, to check each change */
+		clocks = <&scmi_clk 4>;
+		clock-names = "dmc_clk";
+		operating-points-v2 = <&dmc_opp_table>;
+		center-supply = <&vdd_ddr_s0>;
+		mem-supply = <&vdd_log_s0>;
+		upthreshold = <25>;
+		downdifferential = <20>;
+		status = "okay";
+	};
+
+	dmc_opp_table: opp-table-dmc {
+		compatible = "operating-points-v2";
+
+		opp-528000000 {
+			opp-hz = /bits/ 64 <528000000>;
+			opp-microvolt = <675000 675000 875000>, <725000 725000 750000>;
+		};
+		opp-1068000000 {
+			opp-hz = /bits/ 64 <1068000000>;
+			opp-microvolt = <725000 725000 875000>, <737500 737500 750000>;
+		};
+		opp-1560000000 {
+			opp-hz = /bits/ 64 <1560000000>;
+			opp-microvolt = <800000 800000 875000>, <750000 750000 750000>;
+		};
+		opp-2112000000 {
+			opp-hz = /bits/ 64 <2112000000>;
+			opp-microvolt = <875000 875000 875000>, <750000 750000 750000>;
+		};
+	};
+};

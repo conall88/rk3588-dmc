@@ -1,0 +1,39 @@
+#!/bin/sh
+# For an Ubuntu install that boots through u-boot-menu (extlinux) and runs an Armbian kernel
+# package. Install as both /etc/kernel/postinst.d/y-armbian-dtb and /etc/kernel/postrm.d/y-armbian-dtb
+# (mode 0755). It sorts before zz-u-boot-menu, so it runs first.
+#
+# postinst: copies the kernel's DTBs from /usr/lib/linux-image-<version>/ to
+# /lib/firmware/<version>/device-tree/, where u-boot-update looks for them, and copies any
+# overlays staged in /etc/rk1-overlays/ to /lib/firmware/<version>/, where U_BOOT_FDT_OVERLAYS
+# finds them.
+# postrm: removes /lib/firmware/<version>/ for Armbian kernels.
+#
+# Called by run-parts with $1 = kernel version.
+set -e
+ver="$1"
+[ -n "$ver" ] || exit 0
+
+case "$0" in
+*/postrm.d/*)
+	case "$ver" in
+	*-edge-rockchip64|*-current-rockchip64|*-vendor-rk35xx) rm -rf "/lib/firmware/$ver" ;;
+	esac
+	exit 0
+	;;
+esac
+
+src="/usr/lib/linux-image-$ver"
+[ -d "$src/rockchip" ] || exit 0		# not an Armbian kernel
+dst="/lib/firmware/$ver/device-tree"
+rm -rf "$dst.new"
+mkdir -p "$dst.new"
+cp -a "$src/." "$dst.new/"
+rm -rf "$dst"
+mv "$dst.new" "$dst"
+if [ -d /etc/rk1-overlays ]; then
+	for o in /etc/rk1-overlays/*.dtbo; do
+		[ -f "$o" ] && cp -a "$o" "/lib/firmware/$ver/"
+	done
+fi
+exit 0
