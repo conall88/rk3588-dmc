@@ -29,8 +29,13 @@ firmware calls are Rockchip SIP SMCs: `0x82000008` `DRAM_CONFIG`, and `0x8200000
    - write the rate into the shared page and call `SET_RATE`;
    - if the firmware answers "timeout", start the memory controller's MCU (`MCU_START`) and wait up
      to 85 ms for the `complete` interrupt (GIC SPI 73), whose handler calls `POST_SET_RATE`;
-   - raise `vdd_ddr_s0` and `vdd_log_s0` before a faster rate, and lower them after a slower one;
-   - check the result with the SCMI DDR clock (`verify_rate=1`, the default).
+   - raise the rails before a faster rate (`vdd_log_s0` then `vdd_ddr_s0`), and lower them after a
+     slower one (`vdd_ddr_s0` then `vdd_log_s0`), in the vendor's order;
+   - block CPU hotplug during the firmware call, as the vendor does;
+   - read the SCMI DDR clock (`verify_rate=1`, the default) to learn where the memory actually is
+     before touching any voltage;
+   - if a change fails, put the old voltages back only when the memory is confirmed at the old
+     rate. If the rate is unknown, leave the rails at the higher of the two OPPs' voltages.
 3. **Load and policy:** mainline's `rockchip-dfi` devfreq-event measures memory load. Mainline's
    `simple_ondemand` governor picks the rate every 50 ms, with the vendor's tuning: up-threshold
    25 %, down-differential 20 %.
@@ -43,8 +48,17 @@ firmware calls are Rockchip SIP SMCs: `0x82000008` `DRAM_CONFIG`, and `0x8200000
   transition can overlap a change. That's the main reason for the soak test.
 - **Display sync:** it always reports "no display" (`lcdc_type = SCREEN_NULL`). The edge RK1 DTB
   turns the display off.
-- **Not included:** system suspend, the system-status rate levels, the CPU-frequency floor during
-  changes, and the vendor's per-chip OPP selection.
+- **Not included:** system suspend, the system-status rate levels, and the CPU-frequency floor
+  during changes.
+- **Per-chip voltages:** the vendor kernel picks one of three leakage-binned voltage sets
+  (`opp-microvolt-L1`…`L3`, by the chip's eFuse) and otherwise uses the base `opp-microvolt`. The
+  overlay uses the base set, which is the highest at every rate, for both rails, on the RK1's
+  vendor DT. So it can't undervolt a chip, but it runs the rails higher than the vendor would. On
+  one RK1 at 1068 MHz, the vendor ran `vdd_ddr_s0`/`vdd_log_s0` at 675/687.5 mV (its L3 set); the
+  overlay asks for 725/737.5 mV.
+- **Low-temperature rule:** the vendor raises the minimum voltage to 750 mV when the SoC is below
+  15 °C (`rockchip,low-temp`). The module doesn't. Indoors, a running RK3588 sits well above that,
+  but don't use it where the SoC can be that cold.
 
 ### Requirements
 
@@ -67,6 +81,13 @@ firmware calls are Rockchip SIP SMCs: `0x82000008` `DRAM_CONFIG`, and `0x8200000
 | `contrib/y-armbian-dtb` | Kernel hook for Ubuntu systems that boot an Armbian kernel through `u-boot-menu` |
 
 ## Build
+
+**First, stop it loading by itself.** `dkms.conf` sets `AUTOINSTALL`, so every new kernel gets
+the module built. Until the [test plan](#test-plan) passes on that kernel, keep it blacklisted:
+
+```sh
+echo 'blacklist rk3588_dmc' | sudo tee /etc/modprobe.d/rk3588-dmc.conf
+```
 
 - **On an arm64 Docker host**, for a given Armbian headers package (path on `apt.armbian.com`):
 
@@ -93,13 +114,18 @@ firmware calls are Rockchip SIP SMCs: `0x82000008` `DRAM_CONFIG`, and `0x8200000
   sudo install -m 0755 contrib/y-armbian-dtb /etc/kernel/postinst.d/y-armbian-dtb
   sudo install -m 0755 contrib/y-armbian-dtb /etc/kernel/postrm.d/y-armbian-dtb
   sudo install -D -m 0644 rk1-dmc.dtbo /etc/rk1-overlays/rk1-dmc.dtbo
-  echo 'U_BOOT_FDT_OVERLAYS="rk1-dmc.dtbo"' | sudo tee -a /etc/default/u-boot
+  printf '%s\n' 'U_BOOT_FDT_OVERLAYS_DIR="/lib/firmware/"' 'U_BOOT_FDT_OVERLAYS="rk1-dmc.dtbo"' \
+    | sudo tee -a /etc/default/u-boot
   sudo /etc/kernel/postinst.d/y-armbian-dtb "$(uname -r)"
   sudo u-boot-update
+  grep -n fdtoverlays /boot/extlinux/extlinux.conf   # only the Armbian kernel's entry should list it
   ```
 
-Until the tests pass, keep the module from loading at boot: put `blacklist rk3588_dmc` in
-`/etc/modprobe.d/rk3588-dmc.conf`.
+  - **Why the explicit directory:** Ubuntu-Rockchip's `u-boot-menu` (4.2.3ubuntu1+4) looks for
+    overlays in `/lib/firmware/<version>/` by default, but stock Ubuntu's defaults to `/boot/dtbo/`,
+    where this overlay isn't. Setting the directory works with either.
+  - **Your U-Boot must support overlays:** its binary should contain `fdtoverlay_addr_r` and
+    "Failed to apply overlay". The RK1's U-Boot 2024.01 (Ubuntu-Rockchip) does.
 
 ## Test plan
 

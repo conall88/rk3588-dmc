@@ -18,6 +18,7 @@
 
 #include <linux/arm-smccc.h>
 #include <linux/clk.h>
+#include <linux/cpu.h>
 #include <linux/devfreq.h>
 #include <linux/devfreq-event.h>
 #include <linux/interrupt.h>
@@ -242,7 +243,20 @@ static int rk_set_supply(struct rk3588_dmc *dmc, struct regulator *reg,
 	return ret;
 }
 
-static int rk_set_supplies(struct rk3588_dmc *dmc, const struct dev_pm_opp_supply *s)
+/*
+ * The vendor driver's order: on the way up, "mem" (vdd_log) then "center" (vdd_ddr); on the
+ * way down, "center" then "mem".
+ */
+static int rk_raise_supplies(struct rk3588_dmc *dmc, const struct dev_pm_opp_supply *s)
+{
+	int ret = rk_set_supply(dmc, dmc->mem, &s[1], "mem");
+
+	if (ret)
+		return ret;
+	return rk_set_supply(dmc, dmc->center, &s[0], "center");
+}
+
+static int rk_lower_supplies(struct rk3588_dmc *dmc, const struct dev_pm_opp_supply *s)
 {
 	int ret = rk_set_supply(dmc, dmc->center, &s[0], "center");
 
@@ -251,13 +265,19 @@ static int rk_set_supplies(struct rk3588_dmc *dmc, const struct dev_pm_opp_suppl
 	return rk_set_supply(dmc, dmc->mem, &s[1], "mem");
 }
 
+static bool same_mhz(unsigned long a, unsigned long b)
+{
+	return a / 1000000 == b / 1000000;
+}
+
 static int rk3588_dmc_target(struct device *dev, unsigned long *freq, u32 flags)
 {
 	struct rk3588_dmc *dmc = dev_get_drvdata(dev);
 	struct dev_pm_opp_supply new_s[2], old_s[2];
 	struct dev_pm_opp *opp;
-	unsigned long new_rate, old_rate, cur;
-	int ret;
+	unsigned long new_rate, old_rate, cur = 0;
+	bool known;
+	int ret, set_ret;
 
 	opp = devfreq_recommended_opp(dev, freq, flags);
 	if (IS_ERR(opp))
@@ -283,37 +303,61 @@ static int rk3588_dmc_target(struct device *dev, unsigned long *freq, u32 flags)
 	if (ret)
 		goto out;
 
-	/* Scaling up: raise voltages before the frequency. */
+	/* Scaling up: raise voltages before the frequency. The rate hasn't moved yet. */
 	if (new_rate > old_rate) {
-		ret = rk_set_supplies(dmc, new_s);
-		if (ret)
-			goto restore_volt;
-	}
-
-	ret = rk_ddr_set_rate(dmc, new_rate);
-	if (ret) {
-		dev_err(dev, "failed to change DDR rate %lu -> %lu Hz: %d\n",
-			old_rate, new_rate, ret);
-		goto restore_volt;
-	}
-
-	if (verify_rate && dmc->dmc_clk) {
-		cur = clk_get_rate(dmc->dmc_clk);
-		if (cur / 1000000 != new_rate / 1000000) {
-			dev_err(dev, "DDR rate is %lu Hz after asking for %lu Hz\n", cur, new_rate);
-			ret = -EINVAL;
-			goto restore_volt;
+		ret = rk_raise_supplies(dmc, new_s);
+		if (ret) {
+			rk_lower_supplies(dmc, old_s);
+			goto out;
 		}
 	}
-	dmc->rate = new_rate;
 
-	/* Scaling down: lower voltages after the frequency. */
-	if (new_rate < old_rate)
-		rk_set_supplies(dmc, new_s);	/* a failure leaves the higher, safe voltage */
-	goto out;
+	/* As the vendor driver does: no CPU hotplug while the firmware changes the rate. */
+	cpus_read_lock();
+	set_ret = rk_ddr_set_rate(dmc, new_rate);
+	cpus_read_unlock();
 
-restore_volt:
-	rk_set_supplies(dmc, old_s);
+	/*
+	 * Work out where the memory actually is before touching any voltage. Until then the
+	 * rails are at max(old, new): raised for a scale-up, not yet lowered for a scale-down,
+	 * which is safe for either rate.
+	 */
+	known = false;
+	if (verify_rate && dmc->dmc_clk) {
+		cur = clk_get_rate(dmc->dmc_clk);
+		known = same_mhz(cur, new_rate) || same_mhz(cur, old_rate);
+	} else if (!set_ret) {
+		cur = new_rate;		/* the firmware said yes, and nothing to check against */
+		known = true;
+	}
+
+	if (known && same_mhz(cur, new_rate)) {
+		if (set_ret)
+			dev_warn(dev, "firmware reported %d, but the DDR is at %lu Hz\n", set_ret, cur);
+		dmc->rate = new_rate;
+		ret = 0;
+		/* Scaling down: lower voltages after the frequency. */
+		if (new_rate < old_rate)
+			rk_lower_supplies(dmc, new_s);	/* a failure leaves the higher, safe voltage */
+	} else if (known) {
+		/* Still at the old rate: put the old voltages back. */
+		dev_err(dev, "DDR rate change %lu -> %lu Hz failed (%d); still at %lu Hz\n",
+			old_rate, new_rate, set_ret, cur);
+		dmc->rate = old_rate;
+		ret = set_ret ?: -EIO;
+		if (new_rate > old_rate)
+			rk_lower_supplies(dmc, old_s);
+	} else {
+		/*
+		 * Unknown rate: leave the rails at max(old, new), and record the higher rate, so the
+		 * next change down lowers the voltages only after the frequency.
+		 */
+		dev_err(dev, "DDR rate unknown after %lu -> %lu Hz (%d, clock reads %lu Hz)\n",
+			old_rate, new_rate, set_ret, cur);
+		dmc->rate = max(old_rate, new_rate);
+		ret = set_ret ?: -EIO;
+	}
+
 out:
 	*freq = dmc->rate;
 	mutex_unlock(&dmc->lock);
@@ -382,8 +426,13 @@ static int rk_filter_opps(struct rk3588_dmc *dmc)
 			kept++;
 			dmc->max_rate = max(dmc->max_rate, rate);
 		} else {
+			int ret = dev_pm_opp_disable(dev, rate);
+
 			dev_info(dev, "disabling %lu MHz: not offered by the firmware\n", rate / 1000000);
-			dev_pm_opp_disable(dev, rate);
+			if (ret) {
+				dev_err(dev, "cannot disable %lu MHz: %d\n", rate / 1000000, ret);
+				return ret;
+			}
 		}
 	}
 	for (i = 0; i < count; i++) {

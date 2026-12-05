@@ -7,24 +7,33 @@
 # /lib/firmware/<version>/device-tree/, where u-boot-update looks for them, and copies any
 # overlays staged in /etc/rk1-overlays/ to /lib/firmware/<version>/, where U_BOOT_FDT_OVERLAYS
 # finds them.
-# postrm: removes /lib/firmware/<version>/ for Armbian kernels.
+# postrm: removes /lib/firmware/<version>/.
+# Both act only on Armbian kernel versions (-edge-rockchip64, -current-rockchip64, -vendor-rk35xx).
+#
+# u-boot-menu must look for overlays in /lib/firmware/: Ubuntu-Rockchip's u-boot-menu
+# (4.2.3ubuntu1+4) does by default, but stock Ubuntu's defaults to /boot/dtbo/. Set
+# U_BOOT_FDT_OVERLAYS_DIR="/lib/firmware/" in /etc/default/u-boot to be sure.
 #
 # Called by run-parts with $1 = kernel version.
 set -e
 ver="$1"
 [ -n "$ver" ] || exit 0
 
+# Only Armbian's kernels; never touch another kernel's DTB directory.
+case "$ver" in
+*-edge-rockchip64|*-current-rockchip64|*-vendor-rk35xx) ;;
+*) exit 0 ;;
+esac
+
 case "$0" in
 */postrm.d/*)
-	case "$ver" in
-	*-edge-rockchip64|*-current-rockchip64|*-vendor-rk35xx) rm -rf "/lib/firmware/$ver" ;;
-	esac
+	rm -rf "/lib/firmware/$ver"
 	exit 0
 	;;
 esac
 
 src="/usr/lib/linux-image-$ver"
-[ -d "$src/rockchip" ] || exit 0		# not an Armbian kernel
+[ -d "$src/rockchip" ] || exit 0
 dst="/lib/firmware/$ver/device-tree"
 rm -rf "$dst.new"
 mkdir -p "$dst.new"

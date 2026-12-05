@@ -8,6 +8,11 @@
  * 528, 1068, 1560 and 2112 MHz on these modules, so that is what is listed here. vdd_log_s0's
  * maximum is 750 mV, not the vendor's 800 mV, to fit mainline's regulator limits for it.
  *
+ * These are the base opp-microvolt values. The vendor kernel may pick a lower, leakage-binned set
+ * (opp-microvolt-L1..L3) for a given chip; the base set is the highest, so it's safe on any RK1,
+ * just not as frugal. The vendor's low-temperature rule (750 mV minimum below 15 C) isn't
+ * implemented.
+ *
  * The module drops any OPP the firmware doesn't offer.
  */
 
