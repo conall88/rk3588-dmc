@@ -10,3 +10,5 @@ modules.order
 *.dtbo
 .tmp_versions/
 out/
+__pycache__/
+*.pyc
