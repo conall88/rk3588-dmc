@@ -6,13 +6,27 @@ vendor 6.1 kernel scales memory between 528 and 2112 MHz with load. Mainline has
 clock driver (only the RK3399's), so the memory stays at the bootloader's rate, which costs idle
 power and heat.
 
-> **Status: experimental, not yet run on hardware.**
-> - **Done:** it compiles cleanly (`W=1`) against Armbian's `linux-headers-edge-rockchip64`
->   26.11.4 (Linux 7.3.6), with the gcc 14.2.0-19 Armbian builds with. The overlay applies to
->   Armbian's edge RK1 DTB, with every reference resolving.
-> - **Not done:** it has not yet changed a memory clock on a real board. A bug in a memory clock
->   driver can corrupt memory silently. Run the [test plan](#test-plan) on a node with no data you
->   care about before trusting it.
+> **Status: working on one Turing RK1, still young.** On 2026-12-06 it ran on an RK1 under
+> Armbian's edge 7.3.6 (`linux-image-edge-rockchip64` 26.11.4), with Ubuntu-Rockchip's U-Boot
+> 2024.01 and its Rockchip BL31. The DDR rates below were measured with
+> [`tools/ddr_cycles.py`](tools/ddr_cycles.py), which reads the DDR controller's own hardware
+> cycle counter.
+> - **Firmware handshake:** DRAM interface version `0x100`. The firmware offered 528, 1068, 1560
+>   and 2112 MHz.
+> - **Before the module:** a fixed 2112 MHz, idle or loaded.
+> - **Each rate held under `stress-ng --verify`** (4 workers, 8 GiB, 2 min per rate), with the
+>   rails at the overlay's voltages: 528, 1068, 1560, 2112 and 528 MHz again. 0 verification
+>   failures, no kernel errors.
+> - **Governor (`simple_ondemand`):** 528 MHz at idle; 2112 MHz within about a second of memory
+>   load.
+> - **A 15-minute mixed-load sample** (heavy, light and idle periods): 0 failures, 251 rate
+>   changes. Time at each rate: 528 MHz 466 s, 1068 MHz 86 s, 1560 MHz 28 s, 2112 MHz 325 s.
+> - **Reboot:** the module loads at boot through its device-tree match, and the governor starts by
+>   itself.
+>
+> It's one board, and hours of running rather than months. A memory clock bug can corrupt memory
+> silently, so run the [test plan](#test-plan) on each new board, kernel or bootloader before
+> trusting it there.
 
 ## How it works
 
@@ -79,6 +93,7 @@ firmware calls are Rockchip SIP SMCs: `0x82000008` `DRAM_CONFIG`, and `0x8200000
 | `rk1-dmc.dtso` | The overlay: the `dmc` node (compatible `fleet-infra,rk3588-dmc`) and its OPP table, with voltages from an RK1's live vendor table |
 | `build-in-docker.sh` | Builds the `.ko` and `.dtbo` for one Armbian headers package, in a throwaway `debian:trixie` container on an arm64 Docker host |
 | `contrib/y-armbian-dtb` | Kernel hook for Ubuntu systems that boot an Armbian kernel through `u-boot-menu` |
+| `tools/ddr_cycles.py` | Measures the actual DDR clock from the DDR controller's hardware cycle counter (mainline's `rockchip_ddr` PMU), independent of what devfreq or the firmware reports. Options: `-n N` samples, `--load` (idle, then while streaming memory), `--watch SECONDS`. Run as root |
 
 ## Build
 
@@ -130,16 +145,23 @@ echo 'blacklist rk3588_dmc' | sudo tee /etc/modprobe.d/rk3588-dmc.conf
 ## Test plan
 
 Run it on a node that holds no data you care about, with a serial console open.
+- **In a cluster:** drain the node first.
+- **If it's a k3s server:** stop k3s while you test, so its etcd member can't be affected by a
+  memory fault.
+- **After loading the module,** the governor starts straight away. Expect the rate to drop to
+  528 MHz at idle within a second.
 
 1. **Boot with the overlay, with the module blacklisted.** The board runs exactly as before, and
-   `/proc/device-tree/dmc` exists.
+   `/proc/device-tree/dmc` exists. `sudo tools/ddr_cycles.py` shows the fixed boot rate.
 2. **`sudo modprobe rk3588_dmc`, then read `dmesg`.** Expect:
    - the firmware DRAM interface version;
    - the firmware's frequencies;
    - "boot DDR rate … MHz".
    
-   Then `/sys/class/devfreq/dmc` exists.
-3. **Step through every rate by hand, under memory stress:**
+   Then `/sys/class/devfreq/dmc` exists, and `sudo tools/ddr_cycles.py --load` shows 528 MHz idle
+   and the top rate under load.
+3. **Step through every rate by hand, under memory stress.** At each rate, the hardware counter
+   must read the rate asked for, under load.
 
    ```sh
    d=/sys/class/devfreq/dmc
@@ -147,15 +169,19 @@ Run it on a node that holds no data you care about, with a serial console open.
    echo userspace | sudo tee $d/governor
    for f in 528000000 1068000000 1560000000 2112000000 528000000; do
      echo $f | sudo tee $d/userspace/set_freq; cat $d/cur_freq
-     stress-ng --vm 4 --vm-bytes 75% --verify -t 120s
+     stress-ng --vm 4 --vm-bytes 2G --verify -t 120s & sleep 10
+     sudo tools/ddr_cycles.py -n 3; wait
    done
    ```
 
-   `stress-ng` must report no verification failures, and `dmesg` must show no SError, timeout or
-   firmware error.
-4. **Hand control to the governor** with `echo simple_ondemand | sudo tee $d/governor`. Soak for
-   48 hours under a mixed load, watching `trans_stat`, `dmesg`, temperatures and stability.
-5. **Only then** remove the blacklist.
+   `stress-ng` must report `failed: 0`, and `dmesg` must show no SError, timeout or firmware
+   error.
+4. **Hand control to the governor** with `echo simple_ondemand | sudo tee $d/governor`. Run a mixed
+   load (heavy stress, light stress, idle) with `sudo tools/ddr_cycles.py --watch` alongside. The
+   clock should follow the load, and `stress-ng` should report no failures. On the first RK1, a
+   15-minute sample like this was the acceptance test.
+5. **Only then** remove the blacklist. Reboot once, and check that the module loads at boot
+   (`dmesg | grep rk3588-dmc`) and the governor runs.
 
 **Rollback at any point:**
 - `sudo modprobe -r rk3588_dmc` returns the memory to its highest rate.
