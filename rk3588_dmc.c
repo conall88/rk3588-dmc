@@ -467,6 +467,25 @@ static void rk_remove_qos(void *data)
 	cpu_latency_qos_remove_request(data);
 }
 
+static struct devfreq_event_dev *rk_get_dfi(struct device *dev)
+{
+	struct devfreq_event_dev *edev;
+	struct device_node *np;
+	bool available;
+
+	np = of_parse_phandle(dev->of_node, "devfreq-events", 0);
+	available = of_device_is_available(np);
+	of_node_put(np);
+	if (!available)
+		return ERR_PTR(-ENODEV);
+
+	/* The node is there and enabled, so -ENODEV only means its driver hasn't probed yet. */
+	edev = devfreq_event_get_edev_by_phandle(dev, "devfreq-events", 0);
+	if (edev == ERR_PTR(-ENODEV))
+		return ERR_PTR(-EPROBE_DEFER);
+	return edev;
+}
+
 static int rk3588_dmc_probe(struct platform_device *pdev)
 {
 	static const char * const supplies[] = { "center", "mem", NULL };
@@ -490,11 +509,11 @@ static int rk3588_dmc_probe(struct platform_device *pdev)
 	if (res.a0)
 		return dev_err_probe(dev, -ENODEV,
 				     "trusted firmware has no DRAM frequency service (%lx)\n", res.a0);
-	dev_info(dev, "trusted firmware DRAM interface version 0x%lx\n", res.a1);
 
-	dmc->edev = devfreq_event_get_edev_by_phandle(dev, "devfreq-events", 0);
+	dmc->edev = rk_get_dfi(dev);
 	if (IS_ERR(dmc->edev))
 		return dev_err_probe(dev, PTR_ERR(dmc->edev), "no DFI devfreq-event\n");
+	dev_info(dev, "trusted firmware DRAM interface version 0x%lx\n", res.a1);
 
 	dmc->center = devm_regulator_get(dev, "center");
 	if (IS_ERR(dmc->center))
