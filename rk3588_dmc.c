@@ -11,7 +11,9 @@
  * and the vendor OPP selection. Load comes from mainline's rockchip-dfi devfreq-event, and
  * mainline's simple_ondemand governor picks the rate.
  *
- * Not handled, unlike the vendor kernel: system suspend.
+ * Display synchronisation is left out because the vendor driver gets the connector type and
+ * scan-line time from helpers in the vendor DRM driver, which mainline doesn't have. Don't use
+ * this driver on a board that drives a display.
  */
 
 #include <linux/arm-smccc.h>
@@ -27,6 +29,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_qos.h>
 #include <linux/regulator/consumer.h>
@@ -621,8 +624,71 @@ static int rk3588_dmc_probe(struct platform_device *pdev)
 	if (IS_ERR(dmc->devfreq))
 		return dev_err_probe(dev, PTR_ERR(dmc->devfreq), "cannot add devfreq\n");
 
+	/*
+	 * Sleep at the highest rate, so with the highest rail voltages: the vendor driver also
+	 * raises the rails to the top OPP's voltages before suspend. The devfreq core applies this
+	 * before any device suspends, while the PMIC is still reachable.
+	 */
+	dmc->devfreq->suspend_freq = dmc->max_rate;
+
 	return 0;
 }
+
+static int rk3588_dmc_suspend(struct device *dev)
+{
+	struct rk3588_dmc *dmc = dev_get_drvdata(dev);
+	int ret;
+
+	ret = devfreq_suspend_device(dmc->devfreq);
+	if (ret)
+		return ret;
+	ret = devfreq_event_disable_edev(dmc->edev);
+	if (ret)
+		devfreq_resume_device(dmc->devfreq);
+	return ret;
+}
+
+/* The firmware may have brought the memory back at another rate: record where it really is. */
+static void rk_sync_rate(struct rk3588_dmc *dmc)
+{
+	struct dev_pm_opp *opp;
+	unsigned long cur;
+
+	if (!dmc->dmc_clk)
+		return;
+
+	mutex_lock(&dmc->lock);
+	cur = clk_get_rate(dmc->dmc_clk);
+	if (!same_mhz(cur, dmc->rate)) {
+		opp = dev_pm_opp_find_freq_exact(dmc->dev, cur / 1000000 * 1000000, true);
+		if (IS_ERR(opp)) {
+			/* Keep the recorded rate: it's the highest, which matches the rails. */
+			dev_warn(dmc->dev, "DDR resumed at %lu Hz, which has no OPP\n", cur);
+		} else {
+			dmc->rate = dev_pm_opp_get_freq(opp);
+			dev_pm_opp_put(opp);
+		}
+	}
+	mutex_unlock(&dmc->lock);
+}
+
+static int rk3588_dmc_resume(struct device *dev)
+{
+	struct rk3588_dmc *dmc = dev_get_drvdata(dev);
+	int ret;
+
+	rk_sync_rate(dmc);
+
+	ret = devfreq_event_enable_edev(dmc->edev);
+	if (ret)
+		return ret;
+	ret = devfreq_resume_device(dmc->devfreq);
+	if (ret)
+		devfreq_event_disable_edev(dmc->edev);
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(rk3588_dmc_pm_ops, rk3588_dmc_suspend, rk3588_dmc_resume);
 
 static const struct of_device_id rk3588_dmc_of_match[] = {
 	{ .compatible = "rockchip,rk3588-dmc" },
@@ -635,6 +701,7 @@ static struct platform_driver rk3588_dmc_driver = {
 	.driver	= {
 		.name		= "rk3588-dmc",
 		.of_match_table	= rk3588_dmc_of_match,
+		.pm		= pm_sleep_ptr(&rk3588_dmc_pm_ops),
 	},
 };
 module_platform_driver(rk3588_dmc_driver);
