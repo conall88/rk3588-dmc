@@ -18,6 +18,7 @@
 
 #include <linux/arm-smccc.h>
 #include <linux/clk.h>
+#include <linux/completion.h>
 #include <linux/cpu.h>
 #include <linux/devfreq.h>
 #include <linux/devfreq-event.h>
@@ -33,37 +34,40 @@
 #include <linux/pm_opp.h>
 #include <linux/pm_qos.h>
 #include <linux/regulator/consumer.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
-#include <linux/wait.h>
 
 #include <soc/rockchip/pm_domains.h>
+#include <soc/rockchip/rockchip_sip.h>
 
-/* Rockchip SIP interface, from the vendor include/linux/rockchip/rockchip_sip.h */
-#define SIP_DRAM_CONFIG				0x82000008
-#define SIP_SHARE_MEM				0x82000009
-#define SHARE_PAGE_TYPE_DDR			2
-#define SIP_RET_SET_RATE_TIMEOUT		-6
+/* Not in mainline's rockchip_sip.h. Armbian's kernel patches add it there. */
+#ifndef ROCKCHIP_SIP_SHARE_MEM
+#define ROCKCHIP_SIP_SHARE_MEM		0x82000009
+#endif
 
-/* SIP_DRAM_CONFIG sub-commands, from the vendor include/soc/rockchip/rockchip_sip.h */
-#define DRAM_CONFIG_INIT			0x00
-#define DRAM_CONFIG_SET_RATE			0x01
-#define DRAM_CONFIG_GET_VERSION			0x08
-#define DRAM_CONFIG_POST_SET_RATE		0x09
-#define DRAM_CONFIG_MCU_START			0x0c
-#define DRAM_CONFIG_GET_FREQ_INFO		0x0e
+/* ROCKCHIP_SIP_DRAM_FREQ sub-commands, from the vendor include/soc/rockchip/rockchip_sip.h */
+#define DDR_INIT			ROCKCHIP_SIP_CONFIG_DRAM_INIT
+#define DDR_SET_RATE			ROCKCHIP_SIP_CONFIG_DRAM_SET_RATE
+#define DDR_VERSION			0x08
+#define DDR_POST_SET_RATE		0x09
+#define DDR_MCU_START			0x0c
+#define DDR_FREQ_INFO			0x0e
 
-#define MAX_FREQ_COUNT				6
-#define SHARE_PAGES				2	/* 4 KiB interface + 4 KiB DT params */
-#define WAIT_TIMEOUT_MS				(17 * 5)
-#define POLLING_MS				50
-#define SCREEN_NULL				0
+#define DDR_PAGE_TYPE			2
+#define DDR_SHARED_PAGES		2	/* 4 KiB interface + 4 KiB DT params */
+#define DDR_SHARED_SIZE			(DDR_SHARED_PAGES * SZ_4K)
+#define DDR_MAX_FREQS			6
+#define DDR_RET_TIMEOUT			-6
+#define DDR_SCREEN_NULL			0
+#define DDR_WAIT_TIMEOUT_MS		(17 * 5)
+#define DDR_POLLING_MS			50
 
 /*
  * The shared parameter page, laid out exactly as the vendor driver's struct share_params.
  * The firmware reads and writes it, so the field order and sizes must not change.
  */
-struct rk_share_params {
+struct rk3588_ddr_params {
 	u32 hz;
 	u32 lcdc_type;
 	u32 vop;
@@ -76,60 +80,38 @@ struct rk_share_params {
 	u32 update_drv_odt_cfg;
 	u32 update_deskew_cfg;
 	u32 freq_count;
-	u32 freq_info_mhz[MAX_FREQ_COUNT];
+	u32 freq_info_mhz[DDR_MAX_FREQS];
 	u32 wait_mode;
 	u32 vop_scan_line_time_ns;
 };
 
-#define SP(field)	offsetof(struct rk_share_params, field)
-
 struct rk3588_dmc {
 	struct device *dev;
-	struct devfreq *devfreq;
-	struct devfreq_dev_profile profile;
-	struct devfreq_simple_ondemand_data ondemand;
-	struct devfreq_event_dev *edev;
-	struct clk *dmc_clk;		/* optional: SCMI DDR clock, used to verify a change */
+	struct clk *clk;		/* SCMI DDR clock: only read, to check each change */
 	struct regulator *center;	/* vdd_ddr_s0 on the Turing RK1 */
 	struct regulator *mem;		/* vdd_log_s0 on the Turing RK1 */
-	void __iomem *params;
+	struct devfreq_event_dev *event;
+	struct devfreq *devfreq;
+	struct devfreq_dev_profile profile;
+	struct devfreq_simple_ondemand_data governor;
+	struct rk3588_ddr_params __iomem *params;
 	bool params_vmapped;
-	struct pm_qos_request pm_qos;
-	struct mutex lock;
+	struct completion complete;
+	struct pm_qos_request latency;
+	struct mutex lock;		/* serialises rate changes; protects rate and failed */
 	unsigned long rate;
 	unsigned long max_rate;
-
-	int complt_irq;
-	wait_queue_head_t wait_wq;
-	int wait_flag;
+	int irq;
+	int irq_error;
+	bool failed;			/* the real rate is uncertain: no more changes */
 };
 
-static bool verify_rate = true;
-module_param(verify_rate, bool, 0644);
-MODULE_PARM_DESC(verify_rate, "Check the SCMI DDR clock after each change (default: on)");
-
-static struct arm_smccc_res rk_sip(unsigned long fid, unsigned long a0,
-				   unsigned long a1, unsigned long a2)
+static struct arm_smccc_res rk3588_ddr_call(unsigned long arg, unsigned int cmd)
 {
 	struct arm_smccc_res res;
 
-	arm_smccc_smc(fid, a0, a1, a2, 0, 0, 0, 0, &res);
+	arm_smccc_smc(ROCKCHIP_SIP_DRAM_FREQ, arg, 0, cmd, 0, 0, 0, 0, &res);
 	return res;
-}
-
-static struct arm_smccc_res rk_dram(unsigned long a0, unsigned long a1, unsigned long cmd)
-{
-	return rk_sip(SIP_DRAM_CONFIG, a0, a1, cmd);
-}
-
-static u32 sp_read(struct rk3588_dmc *dmc, size_t off)
-{
-	return readl(dmc->params + off);
-}
-
-static void sp_write(struct rk3588_dmc *dmc, size_t off, u32 val)
-{
-	writel(val, dmc->params + off);
 }
 
 /* Map the firmware's shared pages uncached, as the vendor sip_map() does. */
@@ -170,70 +152,82 @@ static void rk_unmap_share(void *data)
 		iounmap(dmc->params);
 }
 
-static irqreturn_t rk_complete_irq(int irq, void *data)
+static irqreturn_t rk3588_dmc_irq(int irq, void *data)
 {
 	struct rk3588_dmc *dmc = data;
 	struct arm_smccc_res res;
 
-	res = rk_dram(SHARE_PAGE_TYPE_DDR, 0, DRAM_CONFIG_POST_SET_RATE);
-	if (res.a0)
-		dev_err_ratelimited(dmc->dev, "post-set-rate failed: %lx\n", res.a0);
-
-	WRITE_ONCE(dmc->wait_flag, 0);
-	wake_up(&dmc->wait_wq);
+	res = rk3588_ddr_call(DDR_PAGE_TYPE, DDR_POST_SET_RATE);
+	dmc->irq_error = res.a0 ? -EIO : 0;
+	complete(&dmc->complete);
 	return IRQ_HANDLED;
 }
 
 /* Start the memory controller's MCU and wait for its completion interrupt. */
-static int rk_wait_complete(struct rk3588_dmc *dmc)
+static int rk3588_dmc_wait_complete(struct rk3588_dmc *dmc)
 {
 	struct arm_smccc_res res;
 	int ret = 0;
 
-	WRITE_ONCE(dmc->wait_flag, -1);
-	enable_irq(dmc->complt_irq);
+	reinit_completion(&dmc->complete);
+	dmc->irq_error = 0;
 	/* Keep CPUs out of deep idle so the interrupt is serviced promptly. */
-	cpu_latency_qos_update_request(&dmc->pm_qos, 0);
+	cpu_latency_qos_update_request(&dmc->latency, 0);
+	enable_irq(dmc->irq);
 
-	res = rk_dram(0, 0, DRAM_CONFIG_MCU_START);
+	res = rk3588_ddr_call(0, DDR_MCU_START);
 	if (res.a0) {
 		dev_err(dmc->dev, "MCU start failed: %lx\n", res.a0);
 		ret = -EIO;
-		goto out;
-	}
-
-	if (!wait_event_timeout(dmc->wait_wq, READ_ONCE(dmc->wait_flag) == 0,
-				msecs_to_jiffies(WAIT_TIMEOUT_MS))) {
-		dev_err_ratelimited(dmc->dev, "timed out waiting for the completion interrupt\n");
-		res = rk_dram(SHARE_PAGE_TYPE_DDR, 0, DRAM_CONFIG_POST_SET_RATE);
-		if (res.a0)
-			dev_err(dmc->dev, "post-set-rate after timeout failed: %lx\n", res.a0);
+	} else if (!wait_for_completion_timeout(&dmc->complete,
+						msecs_to_jiffies(DDR_WAIT_TIMEOUT_MS))) {
 		ret = -ETIMEDOUT;
 	}
-out:
-	cpu_latency_qos_update_request(&dmc->pm_qos, PM_QOS_DEFAULT_VALUE);
-	disable_irq(dmc->complt_irq);
+
+	/*
+	 * This also waits for a running handler, so an interrupt that raced with the timeout
+	 * has either completed the change by now, or never will.
+	 */
+	disable_irq(dmc->irq);
+	if (ret == -ETIMEDOUT && completion_done(&dmc->complete))
+		ret = 0;
+
+	if (ret == -ETIMEDOUT) {
+		/* Clear the interrupt and stop the MCU, as the vendor driver does. */
+		dev_err(dmc->dev, "timed out waiting for the completion interrupt\n");
+		res = rk3588_ddr_call(DDR_PAGE_TYPE, DDR_POST_SET_RATE);
+		if (res.a0)
+			dev_err(dmc->dev, "post-set-rate after timeout failed: %lx\n", res.a0);
+	} else if (!ret) {
+		ret = dmc->irq_error;
+		if (ret)
+			dev_err(dmc->dev, "post-set-rate failed\n");
+	}
+
+	cpu_latency_qos_update_request(&dmc->latency, PM_QOS_DEFAULT_VALUE);
 	return ret;
 }
 
-static int rk_ddr_set_rate(struct rk3588_dmc *dmc, unsigned long rate)
+static int rk3588_dmc_set_rate(struct rk3588_dmc *dmc, unsigned long rate)
 {
 	struct arm_smccc_res res;
+	int ret = 0;
 
-	sp_write(dmc, SP(hz), rate);
-	sp_write(dmc, SP(lcdc_type), SCREEN_NULL);
-	sp_write(dmc, SP(vop_scan_line_time_ns), 0);
-	sp_write(dmc, SP(wait_flag1), 1);
-	sp_write(dmc, SP(wait_flag0), 1);
+	writel(rate, &dmc->params->hz);
+	writel(DDR_SCREEN_NULL, &dmc->params->lcdc_type);
+	writel(0, &dmc->params->vop_scan_line_time_ns);
+	writel(1, &dmc->params->wait_flag1);
+	writel(1, &dmc->params->wait_flag0);
+	/* Publish the parameters before entering the firmware. */
+	wmb();
 
-	res = rk_dram(SHARE_PAGE_TYPE_DDR, 0, DRAM_CONFIG_SET_RATE);
-	if ((int)res.a1 == SIP_RET_SET_RATE_TIMEOUT) {
-		int ret = rk_wait_complete(dmc);
-
-		if (ret)
-			return ret;
-	}
-	return res.a0 ? -EIO : 0;
+	res = rk3588_ddr_call(DDR_PAGE_TYPE, DDR_SET_RATE);
+	/* As the vendor driver does, finish the handshake even if a0 also reports an error. */
+	if ((int)res.a1 == DDR_RET_TIMEOUT)
+		ret = rk3588_dmc_wait_complete(dmc);
+	if (!ret && res.a0)
+		ret = -EIO;
+	return ret;
 }
 
 static int rk_set_supply(struct rk3588_dmc *dmc, struct regulator *reg,
@@ -273,14 +267,40 @@ static bool same_mhz(unsigned long a, unsigned long b)
 	return a / 1000000 == b / 1000000;
 }
 
+static int rk_get_supplies(struct rk3588_dmc *dmc, unsigned long rate,
+			   struct dev_pm_opp_supply *s)
+{
+	struct dev_pm_opp *opp = dev_pm_opp_find_freq_exact(dmc->dev, rate, true);
+	int ret;
+
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+	ret = dev_pm_opp_get_supplies(opp, s);
+	dev_pm_opp_put(opp);
+	return ret;
+}
+
+/*
+ * The memory may be at any rate, so give it the voltages of the highest one, and make no more
+ * changes: another firmware call on top of an uncertain one is not safe.
+ */
+static void rk3588_dmc_give_up(struct rk3588_dmc *dmc)
+{
+	struct dev_pm_opp_supply top_s[2];
+
+	dmc->failed = true;
+	if (rk_get_supplies(dmc, dmc->max_rate, top_s) || rk_raise_supplies(dmc, top_s))
+		dev_err(dmc->dev, "cannot raise the supplies to their highest voltages\n");
+	dev_err(dmc->dev, "DDR frequency scaling stopped; reboot to recover\n");
+}
+
 static int rk3588_dmc_target(struct device *dev, unsigned long *freq, u32 flags)
 {
 	struct rk3588_dmc *dmc = dev_get_drvdata(dev);
 	struct dev_pm_opp_supply new_s[2], old_s[2];
+	unsigned long new_rate, old_rate, cur;
 	struct dev_pm_opp *opp;
-	unsigned long new_rate, old_rate, cur = 0;
-	bool known;
-	int ret, set_ret;
+	int ret;
 
 	opp = devfreq_recommended_opp(dev, freq, flags);
 	if (IS_ERR(opp))
@@ -293,16 +313,10 @@ static int rk3588_dmc_target(struct device *dev, unsigned long *freq, u32 flags)
 
 	mutex_lock(&dmc->lock);
 	old_rate = dmc->rate;
-	if (new_rate == old_rate)
+	if (dmc->failed || new_rate == old_rate)
 		goto out;
 
-	opp = dev_pm_opp_find_freq_exact(dev, old_rate, true);
-	if (IS_ERR(opp)) {
-		ret = PTR_ERR(opp);
-		goto out;
-	}
-	ret = dev_pm_opp_get_supplies(opp, old_s);
-	dev_pm_opp_put(opp);
+	ret = rk_get_supplies(dmc, old_rate, old_s);
 	if (ret)
 		goto out;
 
@@ -331,49 +345,29 @@ static int rk3588_dmc_target(struct device *dev, unsigned long *freq, u32 flags)
 			rk_lower_supplies(dmc, old_s);
 		goto out;
 	}
-	set_ret = rk_ddr_set_rate(dmc, new_rate);
+	ret = rk3588_dmc_set_rate(dmc, new_rate);
 	rockchip_pmu_unblock();
 	cpus_read_unlock();
 
 	/*
-	 * Work out where the memory actually is before touching any voltage. Until then the
-	 * rails are at max(old, new): raised for a scale-up, not yet lowered for a scale-down,
-	 * which is safe for either rate.
+	 * Lower a voltage only when the firmware reported success and the clock agrees. After
+	 * any failure the rails stay at least at max(old, new).
 	 */
-	known = false;
-	if (verify_rate && dmc->dmc_clk) {
-		cur = clk_get_rate(dmc->dmc_clk);
-		known = same_mhz(cur, new_rate) || same_mhz(cur, old_rate);
-	} else if (!set_ret) {
-		cur = new_rate;		/* the firmware said yes, and nothing to check against */
-		known = true;
+	cur = clk_get_rate(dmc->clk);
+	if (!ret && same_mhz(cur, new_rate)) {
+		dmc->rate = new_rate;
+		if (new_rate < old_rate)
+			rk_lower_supplies(dmc, new_s);	/* on failure they stay higher: safe */
+		goto out;
 	}
 
-	if (known && same_mhz(cur, new_rate)) {
-		if (set_ret)
-			dev_warn(dev, "firmware reported %d, but the DDR is at %lu Hz\n", set_ret, cur);
-		dmc->rate = new_rate;
-		ret = 0;
-		/* Scaling down: lower voltages after the frequency. */
-		if (new_rate < old_rate)
-			rk_lower_supplies(dmc, new_s);	/* a failure leaves the higher, safe voltage */
-	} else if (known) {
-		/* Still at the old rate: put the old voltages back. */
-		dev_err(dev, "DDR rate change %lu -> %lu Hz failed (%d); still at %lu Hz\n",
-			old_rate, new_rate, set_ret, cur);
-		dmc->rate = old_rate;
-		ret = set_ret ?: -EIO;
-		if (new_rate > old_rate)
-			rk_lower_supplies(dmc, old_s);
-	} else {
-		/*
-		 * Unknown rate: leave the rails at max(old, new), and record the higher rate, so the
-		 * next change down lowers the voltages only after the frequency.
-		 */
-		dev_err(dev, "DDR rate unknown after %lu -> %lu Hz (%d, clock reads %lu Hz)\n",
-			old_rate, new_rate, set_ret, cur);
+	dev_err(dev, "DDR rate change %lu -> %lu Hz failed (%d); the clock reads %lu Hz\n",
+		old_rate, new_rate, ret, cur);
+	if (!ret)
+		ret = -EIO;
+	if (!same_mhz(cur, old_rate)) {
 		dmc->rate = max(old_rate, new_rate);
-		ret = set_ret ?: -EIO;
+		rk3588_dmc_give_up(dmc);
 	}
 
 out:
@@ -382,13 +376,13 @@ out:
 	return ret;
 }
 
-static int rk3588_dmc_get_dev_status(struct device *dev, struct devfreq_dev_status *stat)
+static int rk3588_dmc_status(struct device *dev, struct devfreq_dev_status *stat)
 {
 	struct rk3588_dmc *dmc = dev_get_drvdata(dev);
 	struct devfreq_event_data edata;
 	int ret;
 
-	ret = devfreq_event_get_event(dmc->edev, &edata);
+	ret = devfreq_event_get_event(dmc->event, &edata);
 	if (ret < 0)
 		return ret;
 
@@ -398,7 +392,7 @@ static int rk3588_dmc_get_dev_status(struct device *dev, struct devfreq_dev_stat
 	return 0;
 }
 
-static int rk3588_dmc_get_cur_freq(struct device *dev, unsigned long *freq)
+static int rk3588_dmc_current(struct device *dev, unsigned long *freq)
 {
 	struct rk3588_dmc *dmc = dev_get_drvdata(dev);
 
@@ -410,24 +404,24 @@ static int rk3588_dmc_get_cur_freq(struct device *dev, unsigned long *freq)
 static int rk_filter_opps(struct rk3588_dmc *dmc)
 {
 	struct device *dev = dmc->dev;
-	unsigned long fw_rate[MAX_FREQ_COUNT], rate;
+	unsigned long fw_rate[DDR_MAX_FREQS], rate;
 	struct arm_smccc_res res;
 	struct dev_pm_opp *opp;
 	u32 count, i;
 	int kept = 0;
 
-	res = rk_dram(SHARE_PAGE_TYPE_DDR, 0, DRAM_CONFIG_GET_FREQ_INFO);
+	res = rk3588_ddr_call(DDR_PAGE_TYPE, DDR_FREQ_INFO);
 	if (res.a0) {
 		dev_err(dev, "firmware has no frequency info: %lx\n", res.a0);
 		return -EIO;
 	}
-	count = sp_read(dmc, SP(freq_count));
-	if (!count || count > MAX_FREQ_COUNT) {
+	count = readl(&dmc->params->freq_count);
+	if (!count || count > DDR_MAX_FREQS) {
 		dev_err(dev, "firmware reports %u frequencies\n", count);
 		return -EINVAL;
 	}
 	for (i = 0; i < count; i++) {
-		fw_rate[i] = (unsigned long)sp_read(dmc, SP(freq_info_mhz) + i * sizeof(u32)) * 1000000;
+		fw_rate[i] = readl(&dmc->params->freq_info_mhz[i]) * 1000000UL;
 		dev_info(dev, "firmware frequency %u: %lu MHz\n", i, fw_rate[i] / 1000000);
 	}
 
@@ -466,7 +460,7 @@ static int rk_filter_opps(struct rk3588_dmc *dmc)
 }
 
 /* On unbind, leave the memory at its highest rate, as it would be without this driver. */
-static void rk_restore_max(void *data)
+static void rk3588_dmc_restore_max(void *data)
 {
 	struct rk3588_dmc *dmc = data;
 	unsigned long freq = dmc->max_rate;
@@ -475,12 +469,12 @@ static void rk_restore_max(void *data)
 		rk3588_dmc_target(dmc->dev, &freq, 0);
 }
 
-static void rk_disable_edev(void *data)
+static void rk3588_dmc_disable_event(void *data)
 {
 	devfreq_event_disable_edev(data);
 }
 
-static void rk_remove_qos(void *data)
+static void rk3588_dmc_remove_qos(void *data)
 {
 	cpu_latency_qos_remove_request(data);
 }
@@ -520,17 +514,17 @@ static int rk3588_dmc_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	dmc->dev = dev;
 	mutex_init(&dmc->lock);
-	init_waitqueue_head(&dmc->wait_wq);
+	init_completion(&dmc->complete);
 	platform_set_drvdata(pdev, dmc);
 
-	res = rk_dram(0, 0, DRAM_CONFIG_GET_VERSION);
+	res = rk3588_ddr_call(0, DDR_VERSION);
 	if (res.a0)
 		return dev_err_probe(dev, -ENODEV,
 				     "trusted firmware has no DRAM frequency service (%lx)\n", res.a0);
 
-	dmc->edev = rk_get_dfi(dev);
-	if (IS_ERR(dmc->edev))
-		return dev_err_probe(dev, PTR_ERR(dmc->edev), "no DFI devfreq-event\n");
+	dmc->event = rk_get_dfi(dev);
+	if (IS_ERR(dmc->event))
+		return dev_err_probe(dev, PTR_ERR(dmc->event), "no DFI devfreq-event\n");
 	dev_info(dev, "trusted firmware DRAM interface version 0x%lx\n", res.a1);
 
 	dmc->center = devm_regulator_get(dev, "center");
@@ -540,38 +534,40 @@ static int rk3588_dmc_probe(struct platform_device *pdev)
 	if (IS_ERR(dmc->mem))
 		return dev_err_probe(dev, PTR_ERR(dmc->mem), "no mem-supply\n");
 
-	dmc->dmc_clk = devm_clk_get_optional(dev, "dmc_clk");
-	if (IS_ERR(dmc->dmc_clk))
-		return dev_err_probe(dev, PTR_ERR(dmc->dmc_clk), "bad dmc_clk\n");
+	dmc->clk = devm_clk_get(dev, "dmc_clk");
+	if (IS_ERR(dmc->clk))
+		return dev_err_probe(dev, PTR_ERR(dmc->clk), "no dmc_clk\n");
 
-	dmc->complt_irq = platform_get_irq_byname(pdev, "complete");
-	if (dmc->complt_irq < 0)
-		return dmc->complt_irq;
-	ret = devm_request_irq(dev, dmc->complt_irq, rk_complete_irq, IRQF_NO_AUTOEN,
+	dmc->irq = platform_get_irq_byname(pdev, "complete");
+	if (dmc->irq < 0)
+		return dmc->irq;
+	ret = devm_request_irq(dev, dmc->irq, rk3588_dmc_irq, IRQF_NO_AUTOEN,
 			       dev_name(dev), dmc);
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot request the completion interrupt\n");
 
-	cpu_latency_qos_add_request(&dmc->pm_qos, PM_QOS_DEFAULT_VALUE);
-	ret = devm_add_action_or_reset(dev, rk_remove_qos, &dmc->pm_qos);
+	cpu_latency_qos_add_request(&dmc->latency, PM_QOS_DEFAULT_VALUE);
+	ret = devm_add_action_or_reset(dev, rk3588_dmc_remove_qos, &dmc->latency);
 	if (ret)
 		return ret;
 
 	/* Shared parameter pages: first 4 KiB the interface, then DT parameters. */
-	res = rk_sip(SIP_SHARE_MEM, SHARE_PAGES, SHARE_PAGE_TYPE_DDR, 0);
-	if (res.a0)
+	arm_smccc_smc(ROCKCHIP_SIP_SHARE_MEM, DDR_SHARED_PAGES, DDR_PAGE_TYPE, 0, 0, 0, 0, 0, &res);
+	if (res.a0 || !res.a1)
 		return dev_err_probe(dev, -ENOMEM, "firmware gave no shared memory (%lx)\n", res.a0);
-	dmc->params = rk_map_share(res.a1, SHARE_PAGES * PAGE_SIZE, &dmc->params_vmapped);
+	dmc->params = rk_map_share(res.a1, DDR_SHARED_SIZE, &dmc->params_vmapped);
 	if (!dmc->params)
 		return -ENOMEM;
 	ret = devm_add_action_or_reset(dev, rk_unmap_share, dmc);
 	if (ret)
 		return ret;
-	memset_io(dmc->params, 0, SHARE_PAGES * PAGE_SIZE);
+	memset_io(dmc->params, 0, DDR_SHARED_SIZE);
 	if (!of_property_read_u32(dev->of_node, "wait-mode", &val))
-		sp_write(dmc, SP(wait_mode), val);
+		writel(val, &dmc->params->wait_mode);
+	/* Publish the cleared pages before the firmware reads them. */
+	wmb();
 
-	res = rk_dram(SHARE_PAGE_TYPE_DDR, 0, DRAM_CONFIG_INIT);
+	res = rk3588_ddr_call(DDR_PAGE_TYPE, DDR_INIT);
 	if (res.a0)
 		return dev_err_probe(dev, -EIO, "DRAM init call failed (%lx)\n", res.a0);
 
@@ -586,9 +582,9 @@ static int rk3588_dmc_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "no usable OPPs\n");
 
 	/* Start from the rate the bootloader left, rounded to an OPP. */
-	rate = dmc->dmc_clk ? clk_get_rate(dmc->dmc_clk) : 0;
+	rate = clk_get_rate(dmc->clk);
 	if (!rate)
-		rate = dmc->max_rate;
+		return dev_err_probe(dev, -EIO, "cannot read the DDR clock\n");
 	opp = devfreq_recommended_opp(dev, &rate, 0);
 	if (IS_ERR(opp))
 		return dev_err_probe(dev, PTR_ERR(opp), "no OPP for the boot rate\n");
@@ -597,30 +593,30 @@ static int rk3588_dmc_probe(struct platform_device *pdev)
 	dev_info(dev, "boot DDR rate %lu MHz, highest %lu MHz\n",
 		 dmc->rate / 1000000, dmc->max_rate / 1000000);
 
-	ret = devfreq_event_enable_edev(dmc->edev);
+	ret = devfreq_event_enable_edev(dmc->event);
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot enable the DFI\n");
-	ret = devm_add_action_or_reset(dev, rk_disable_edev, dmc->edev);
+	ret = devm_add_action_or_reset(dev, rk3588_dmc_disable_event, dmc->event);
 	if (ret)
 		return ret;
 
 	/* Registered before the devfreq device, so it runs after the devfreq is gone. */
-	ret = devm_add_action(dev, rk_restore_max, dmc);
+	ret = devm_add_action(dev, rk3588_dmc_restore_max, dmc);
 	if (ret)
 		return ret;
 
-	dmc->ondemand.upthreshold = 25;
-	dmc->ondemand.downdifferential = 20;
-	of_property_read_u32(dev->of_node, "upthreshold", &dmc->ondemand.upthreshold);
-	of_property_read_u32(dev->of_node, "downdifferential", &dmc->ondemand.downdifferential);
+	dmc->governor.upthreshold = 25;
+	dmc->governor.downdifferential = 20;
+	of_property_read_u32(dev->of_node, "upthreshold", &dmc->governor.upthreshold);
+	of_property_read_u32(dev->of_node, "downdifferential", &dmc->governor.downdifferential);
 
 	dmc->profile.initial_freq = dmc->rate;
-	dmc->profile.polling_ms = POLLING_MS;
+	dmc->profile.polling_ms = DDR_POLLING_MS;
 	dmc->profile.target = rk3588_dmc_target;
-	dmc->profile.get_dev_status = rk3588_dmc_get_dev_status;
-	dmc->profile.get_cur_freq = rk3588_dmc_get_cur_freq;
+	dmc->profile.get_dev_status = rk3588_dmc_status;
+	dmc->profile.get_cur_freq = rk3588_dmc_current;
 	dmc->devfreq = devm_devfreq_add_device(dev, &dmc->profile,
-					       DEVFREQ_GOV_SIMPLE_ONDEMAND, &dmc->ondemand);
+					       DEVFREQ_GOV_SIMPLE_ONDEMAND, &dmc->governor);
 	if (IS_ERR(dmc->devfreq))
 		return dev_err_probe(dev, PTR_ERR(dmc->devfreq), "cannot add devfreq\n");
 
@@ -642,7 +638,7 @@ static int rk3588_dmc_suspend(struct device *dev)
 	ret = devfreq_suspend_device(dmc->devfreq);
 	if (ret)
 		return ret;
-	ret = devfreq_event_disable_edev(dmc->edev);
+	ret = devfreq_event_disable_edev(dmc->event);
 	if (ret)
 		devfreq_resume_device(dmc->devfreq);
 	return ret;
@@ -654,12 +650,9 @@ static void rk_sync_rate(struct rk3588_dmc *dmc)
 	struct dev_pm_opp *opp;
 	unsigned long cur;
 
-	if (!dmc->dmc_clk)
-		return;
-
 	mutex_lock(&dmc->lock);
-	cur = clk_get_rate(dmc->dmc_clk);
-	if (!same_mhz(cur, dmc->rate)) {
+	cur = clk_get_rate(dmc->clk);
+	if (!dmc->failed && !same_mhz(cur, dmc->rate)) {
 		opp = dev_pm_opp_find_freq_exact(dmc->dev, cur / 1000000 * 1000000, true);
 		if (IS_ERR(opp)) {
 			/* Keep the recorded rate: it's the highest, which matches the rails. */
@@ -679,28 +672,28 @@ static int rk3588_dmc_resume(struct device *dev)
 
 	rk_sync_rate(dmc);
 
-	ret = devfreq_event_enable_edev(dmc->edev);
+	ret = devfreq_event_enable_edev(dmc->event);
 	if (ret)
 		return ret;
 	ret = devfreq_resume_device(dmc->devfreq);
 	if (ret)
-		devfreq_event_disable_edev(dmc->edev);
+		devfreq_event_disable_edev(dmc->event);
 	return ret;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(rk3588_dmc_pm_ops, rk3588_dmc_suspend, rk3588_dmc_resume);
 
-static const struct of_device_id rk3588_dmc_of_match[] = {
+static const struct of_device_id rk3588_dmc_match[] = {
 	{ .compatible = "rockchip,rk3588-dmc" },
 	{ }
 };
-MODULE_DEVICE_TABLE(of, rk3588_dmc_of_match);
+MODULE_DEVICE_TABLE(of, rk3588_dmc_match);
 
 static struct platform_driver rk3588_dmc_driver = {
 	.probe	= rk3588_dmc_probe,
 	.driver	= {
 		.name		= "rk3588-dmc",
-		.of_match_table	= rk3588_dmc_of_match,
+		.of_match_table	= rk3588_dmc_match,
 		.pm		= pm_sleep_ptr(&rk3588_dmc_pm_ops),
 	},
 };
