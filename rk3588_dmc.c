@@ -605,10 +605,9 @@ static int rk3588_dmc_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	/* The vendor device tree's tuning. */
 	dmc->governor.upthreshold = 25;
 	dmc->governor.downdifferential = 20;
-	of_property_read_u32(dev->of_node, "upthreshold", &dmc->governor.upthreshold);
-	of_property_read_u32(dev->of_node, "downdifferential", &dmc->governor.downdifferential);
 
 	dmc->profile.initial_freq = dmc->rate;
 	dmc->profile.polling_ms = DDR_POLLING_MS;

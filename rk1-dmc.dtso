@@ -33,8 +33,6 @@
 		operating-points-v2 = <&dmc_opp_table>;
 		center-supply = <&vdd_ddr_s0>;
 		mem-supply = <&vdd_log_s0>;
-		upthreshold = <25>;
-		downdifferential = <20>;
 		status = "okay";
 	};
 
