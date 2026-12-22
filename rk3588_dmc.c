@@ -11,9 +11,7 @@
  * and the vendor OPP selection. Load comes from mainline's rockchip-dfi devfreq-event, and
  * mainline's simple_ondemand governor picks the rate.
  *
- * Not handled, unlike the vendor kernel: power-domain transitions are not serialised against
- * a rate change (the vendor kernel blocks them with a lock that mainline doesn't have), and
- * system suspend is not supported.
+ * Not handled, unlike the vendor kernel: system suspend.
  */
 
 #include <linux/arm-smccc.h>
@@ -35,6 +33,8 @@
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
+
+#include <soc/rockchip/pm_domains.h>
 
 /* Rockchip SIP interface, from the vendor include/linux/rockchip/rockchip_sip.h */
 #define SIP_DRAM_CONFIG				0x82000008
@@ -312,9 +312,24 @@ static int rk3588_dmc_target(struct device *dev, unsigned long *freq, u32 flags)
 		}
 	}
 
-	/* As the vendor driver does: no CPU hotplug while the firmware changes the rate. */
+	/*
+	 * No CPU hotplug (as in the vendor driver) and no power-domain transitions while the
+	 * firmware changes the rate. Hold the power-domain lock for the firmware call only:
+	 * regulator and clock calls can take the clk prepare lock, whose holders may themselves
+	 * be waiting for a power domain.
+	 */
 	cpus_read_lock();
+	ret = rockchip_pmu_block();
+	if (ret) {
+		cpus_read_unlock();
+		dev_err(dev, "cannot block power-domain transitions: %d\n", ret);
+		/* The firmware wasn't called, so the memory is still at the old rate. */
+		if (new_rate > old_rate)
+			rk_lower_supplies(dmc, old_s);
+		goto out;
+	}
 	set_ret = rk_ddr_set_rate(dmc, new_rate);
+	rockchip_pmu_unblock();
 	cpus_read_unlock();
 
 	/*
