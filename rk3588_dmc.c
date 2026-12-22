@@ -12,8 +12,8 @@
  * mainline's simple_ondemand governor picks the rate.
  *
  * Display synchronisation is left out because the vendor driver gets the connector type and
- * scan-line time from helpers in the vendor DRM driver, which mainline doesn't have. Don't use
- * this driver on a board that drives a display.
+ * scan-line time from helpers in the vendor DRM driver, which mainline doesn't have. So the
+ * driver refuses to probe where the display controller is enabled.
  */
 
 #include <linux/arm-smccc.h>
@@ -479,6 +479,20 @@ static void rk3588_dmc_remove_qos(void *data)
 	cpu_latency_qos_remove_request(data);
 }
 
+/* Without display synchronisation, a rate change can disturb an active display. */
+static bool rk_display_enabled(void)
+{
+	struct device_node *np;
+
+	for_each_compatible_node(np, NULL, "rockchip,rk3588-vop") {
+		if (of_device_is_available(np)) {
+			of_node_put(np);
+			return true;
+		}
+	}
+	return false;
+}
+
 static struct devfreq_event_dev *rk_get_dfi(struct device *dev)
 {
 	struct devfreq_event_dev *edev;
@@ -516,6 +530,10 @@ static int rk3588_dmc_probe(struct platform_device *pdev)
 	mutex_init(&dmc->lock);
 	init_completion(&dmc->complete);
 	platform_set_drvdata(pdev, dmc);
+
+	if (rk_display_enabled())
+		return dev_err_probe(dev, -EOPNOTSUPP,
+				     "the display controller is enabled, which is not supported\n");
 
 	res = rk3588_ddr_call(0, DDR_VERSION);
 	if (res.a0)
