@@ -591,7 +591,7 @@ static int rk3588_dmc_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id rk3588_dmc_of_match[] = {
-	{ .compatible = "fleet-infra,rk3588-dmc" },
+	{ .compatible = "rockchip,rk3588-dmc" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, rk3588_dmc_of_match);

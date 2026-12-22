@@ -21,7 +21,7 @@
 
 &{/} {
 	dmc {
-		compatible = "fleet-infra,rk3588-dmc";
+		compatible = "rockchip,rk3588-dmc";
 		/* GIC_SPI 73 IRQ_TYPE_LEVEL_HIGH, 4-cell GICv3 specifier */
 		interrupt-parent = <&gic>;
 		interrupts = <0 73 4 0>;
